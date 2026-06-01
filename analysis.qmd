@@ -1,0 +1,656 @@
+---
+title: "Pre-Release Information Leakage in Kalshi Prediction Markets"
+author: "Indigo Lee"
+format:
+  pdf:
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+---
+
+# I. Motivation
+
+If you could know the result of something right before it happened, would you bet big on it?
+
+Interested in quantitative finance and how market-makers work, I learned that Kalshi's public REST API provides the ability to understand price movements in Kalshi's markets at a granular level. Around the same time, I came across material suggesting that information leakage — and possible insider trading — might occur on the platform, allowing traders with advance knowledge to profit ahead of public announcements. I set out to explore whether that signal is detectable in the microstructure data.
+
+# II. Introduction
+
+Prediction markets like Kalshi allow people to trade on real-world outcomes: economic indicators, elections, sports, and policy decisions. These markets move fast, often within seconds of new information. Because of that speed, they create a rare chance to test whether traders act on private information before public releases. Many retail traders have no knowledge on the direction of the market, and trade on hunches rather than models. This becomes highly lucrative for Kalshi as users effectively pay them a small transaction fee to play a zero-sum game. Essentially, Kalshi works like any other online gambling site like Draft Kings, Fliff, or Prize Picks, in that their developers use quantitative models to set the prices of different contracts based on expected probabilities of those contracts occurring. This is made simple in the explanation below.
+
+First, Kalshi's team designs a question with a clear outcome (e.g., "Will CPI exceed 3% during October?"). They define the rules, settlement data source, and exact time the event resolves. Any "contract," or redeemable voucher held by users that mimics the function of a stock, pays \$1 if yes, \$0 if no. Next, Kalshi's back-end turns that question into a tradeable asset. This market is created and then made live on Kalshi for users to start trading. Each contract has an order book, bids and asks, just like a stock. Users place buy and sell orders at prices between \$0 and \$1. Importantly, the prices seen on Kalshi represent the implied probabilities of an event. If the highest bid is \$0.42 and the lowest ask is \$0.44, the "market probability" is roughly 43%. These prices move in real time based on supply, demand, and new information. This means that a sudden shift in price directly corresponds to a sudden shift in the new market probability. Eventually, once the outcome is released (e.g., BLS publishes CPI), Kalshi checks the rules. Every "yes" contract becomes \$1. Every "no" contract becomes \$0.
+
+The purpose of this project is to determine whether Kalshi prediction markets show statistically meaningful price movements in the time immediately before the release of sensitive macroeconomic data. The reason for macroeconomic data is because it's relatively discrete in its announcement nature. The guiding hypothesis is simple: if information about CPI, core PCE, Federal Reserve rate decisions, non-farm payrolls, or the unemployment rate reaches traders before the official publication time, then the winning contracts should exhibit abnormal volatility just prior to these releases. This idea shaped the entire design of the analysis. It required a clean definition of "normal" intraday volatility, a standardized way of measuring abnormality, and a framework for comparing dozens of events across macroeconomic series with very different market structures.
+
+# III. Data
+
+All data is pulled directly from Kalshi's public REST API (https://api.elections.kalshi.com/trade-api/v2). Similar to how any financial data would be pulled from the U.S. stock market, the data were constructed entirely from uniform one minute candles, which show stock movement during a slice of time, pulled through the Kalshi API. Assembling a usable dataset demanded extensive preprocessing. Kalshi is new, and a relatively small market in terms of total trading volume compared to major financial markets like the S&P 500. Because of this, Kalshi markets vary widely in liquidity and data completeness, and the code incorporates a diagnostic layer to filter out events with insufficient baseline data, missing candles, flat prices, or unresolved contracts. Release timestamps had to be aligned precisely with price histories, and the system needed to identify the correct winning contract for each event before computing any statistics. These safeguards made the final sample both clean and reproducible.
+
+In this project, each Kalshi market is identified by a "ticker," which is a short alphanumeric code used to label a specific event, similar to how stock tickers label companies such as AAPL for Apple. A Kalshi ticker encodes the market family, the event type, and the scheduled release date. For example, the ticker KXFEDDECISION-25JUL represents the Federal Reserve interest rate decision scheduled for July 2025. The segment "KX" is used because it is Kalshi's ticker prefix, "FEDDECISION" specifies the event series, and "25JUL" indicates the month and year of the announcement. All tickers in our dataset follow this same structure, and the long letter strings appearing in the summary tables are simply these encoded event identifiers.
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+
+library(readr)
+library(httr)
+library(jsonlite)
+library(dplyr)
+library(tibble)
+library(lubridate)
+library(ggplot2)
+library(tidyverse)
+library(tidyr)
+
+kalshi_green <- "#60d099"
+
+theme_kalshi <- function() {
+  theme_minimal(base_family = "Helvetica") +
+    theme(
+      plot.background  = element_rect(fill = "black", colour = NA),
+      panel.background = element_rect(fill = "black", colour = NA),
+      panel.grid.major = element_line(colour = "#333333", linewidth = 0.3),
+      panel.grid.minor = element_blank(),
+      axis.text        = element_text(colour = "white"),
+      axis.title       = element_text(colour = "white"),
+      plot.title       = element_text(colour = "white", face = "bold", size = 14),
+      plot.subtitle    = element_text(colour = "white"),
+      axis.line.x      = element_line(colour = "white"),
+      axis.line.y      = element_line(colour = "white")
+    )
+}
+
+events <- read_csv("data/kalshi_events_summary.csv", show_col_types = FALSE) |>
+  mutate(series = sub("-.*$", "", event))
+
+events <- events |>
+  mutate(
+    series = dplyr::case_when(
+      series %in% c("FEDDECISION", "KXFEDDECISION") ~ "FEDDECISION",
+      TRUE ~ series
+    )
+  )
+
+series_vec <- c(
+  "KXCPIYOY",
+  "KXPAYROLLS",
+  "KXPCECORE",
+  "KXU3",
+  "KXFEDDECISION",
+  "FEDDECISION"
+)
+
+fetch_series_markets <- function(series_ticker, limit = 500) {
+  Sys.sleep(0.4)
+
+  url <- "https://api.elections.kalshi.com/trade-api/v2/markets"
+  res <- httr::GET(
+    url,
+    query = list(
+      series_ticker = series_ticker,
+      status        = "closed",
+      limit         = limit
+    )
+  )
+
+  httr::stop_for_status(res)
+
+  txt <- httr::content(res, as = "text", encoding = "UTF-8")
+  j   <- jsonlite::fromJSON(txt, flatten = TRUE)
+
+  if (is.null(j$markets) || length(j$markets) == 0) {
+    return(tibble::tibble())
+  }
+
+  tibble::as_tibble(j$markets) |>
+    dplyr::mutate(
+      series_ticker = series_ticker,
+      close_time    = lubridate::as_datetime(close_time, tz = "UTC"),
+      dplyr::across(
+        dplyr::any_of(c("yes_price", "no_price", "last_price",
+                        "yes_bid", "yes_ask", "no_bid", "no_ask")),
+        ~ .x / 100
+      )
+    )
+}
+
+kalshi_past_econ <- purrr::map_dfr(series_vec, fetch_series_markets)
+
+head(kalshi_past_econ)
+```
+
+For each event, the analysis measured price movements over an eight hour window preceding the release, treating the first seven hours as the baseline period. This baseline allowed the system to estimate the typical intraday volatility for that specific market on that specific day. Price movements in the last hour and the last ten minutes were then compared to this baseline through standardized z scores, providing a direct measure of how unusual the final pre release activity was. Because the baseline and event windows use the same market and same candle structure, these z scores offer a meaningful comparison across series with fundamentally different levels of liquidity. The recent midprice is the average absolute minute-level price change in the last hour or last ten minutes before the release, the $\mu$ midprice is the average absolute price change during the baseline period, and the standard deviation of the mid price is the standard deviation of the baseline price changes.
+
+![](assets/equations.png)
+
+Once the z scores were constructed, clear patterns emerged.
+
+```{r}
+head(events)
+```
+
+The processed dataset shown above has one row for each economic release (such as CPI, PCE, payrolls, or the unemployment rate). For every event, we compute standardized z-scores at multiple horizons (72 hours before the release all the way down to the last 10 minutes, primarily looking at the 8 hour to last 10 minute z scores) and we also store the corresponding baseline averages from each window. This structure makes it possible to see not only whether a market moved unusually, but also when that movement occurred.
+
+```{r}
+# Proportion of big moves by series
+big_move_rates <- events |>
+  group_by(series) |>
+  summarise(
+    n = n(),
+    p_big_hr  = mean(big_move_last_hr, na.rm = TRUE),
+    p_big_10m = mean(big_move_last_10m, na.rm = TRUE)
+  )
+
+big_move_rates |>
+  ggplot(aes(x = series, y = p_big_hr)) +
+  geom_col() +
+  labs(
+    title = "Share of Events with |z_last_hour| > 2 by Series",
+    y = "Proportion of 'big moves' (|z_last_hour| > 2)",
+    x = "Series"
+  )
+```
+
+Across series, pre-release behavior is far from uniform. The above shows the fraction of events in each series with last-hour moves exceeding two standard deviations, while the table below reports average and median \|z\| values by series. These diagnostics reveal that core PCE and nonfarm payrolls are the most volatile ahead of release. In our sample, roughly half of PCE and payroll events have \|z_last_hour\| \> 2, and their mean absolute z-scores are noticeably larger than those of other markets. A few PCE and payroll releases produce extremely large last-hour z-scores, consistent with occasional sharp repricing as traders update views about inflation and the labor market.
+
+```{r}
+events_summary <- events |>
+  group_by(series) |>
+  summarise(
+    mean_abs_z     = mean(abs(z_last_hour), na.rm = TRUE),
+    median_abs_z   = median(abs(z_last_hour), na.rm = TRUE),
+    proportion_big = mean(abs(z_last_hour) > 2, na.rm = TRUE),
+    n_events       = n(),
+    .groups        = "drop"
+  )
+
+events_summary
+```
+
+CPI, or Consumer Price Index, which measures household inflation, does show meaningful pre-release activity, but it is not the most extreme series in our dataset. A few CPI releases generate dramatic last-hour price moves—some above five standard deviations—yet these are relatively uncommon. In our sample, only 1 out of 10 CPI events produced a last-hour \|z\| greater than 2. A binomial test confirms that this 10% frequency is consistent with noise, not a systematic pattern (p ≈ 0.40). So while individual CPI events can look visually striking, the broader pattern does not support the idea that CPI markets consistently exhibit abnormal last-minute volatility.
+
+Core PCE, the Federal Reserve's preferred inflation measure because it removes volatile food and energy prices, displays a much more irregular and extreme volatility profile. Although the series has fewer observations, it contains several unusually large movements—some rising above 7 or 8 standard deviations in the last hour. Half of the PCE events exceed \|z\| = 2. These extremes are difficult to explain with ordinary intraday fluctuations and likely reflect a combination of thin liquidity and rapid repricing right before release. Among all indicators, PCE stands out as having the most pronounced tail behavior.
+
+Nonfarm payrolls, which measure monthly job growth outside the farming sector, fall between PCE and CPI. Payroll markets frequently show moderate jumps—several in the 3–4σ range—and half their events exceed \|z\| = 2. This suggests that traders sometimes reposition aggressively just before the labor report, but the volatility is not as extreme as PCE and not as inconsistent as CPI.
+
+Federal Reserve decision markets, which trade on FOMC (Federal Open Market Committee) interest-rate announcements, are comparatively stable. Their last-hour z-scores cluster in a narrow band and rarely exceed \|z\| = 2. This aligns with how monetary policy communication works: the Fed releases information through scheduled statements, forward guidance, and interest-rate futures, which reduces the likelihood of sudden, last-minute repricing. The calmness of these markets provides a useful benchmark—if the methodology were artificially inflating noise, Fed decisions would appear more erratic than they do.
+
+Unemployment (U3) markets, which trade on the official headline unemployment rate, show the lowest volatility of all. The unemployment rate changes gradually from month to month, and Kalshi's structure for this market (where the highest "Yes" strike determines the winner) creates straightforward price dynamics. As a result, almost all unemployment releases stay well within normal intraday variation.
+
+```{r}
+events |>
+  mutate(abs_z_hr = abs(z_last_hour)) |>
+  ggplot(aes(x = series, y = abs_z_hr)) +
+  geom_boxplot() +
+  geom_point(color = kalshi_green, alpha = 0.6)+
+  labs(
+    title = "Distribution of Last-Hour |Z|-Scores by Series",
+    x = "Series",
+    y = "|z_last_hour|"
+  ) +
+  theme_kalshi()
+```
+
+Additionally, cross-series comparisons reveal pronounced differences in pre-release volatility. The distribution of last-hour \|z\|-scores (Figure 1) shows that core PCE exhibits the highest volatility, with several events above 6–8 standard deviations. Payrolls is similarly active, with half of its events exceeding \|z\| = 2. CPI, by contrast, sits in the middle of the distribution: it has a few notable spikes but generally shows more moderate last-hour movements. Federal Reserve decisions and unemployment (U3) mark the calmer end of the spectrum, with relatively tight distributions and few large moves.
+
+# IV. Analysis
+
+The above data section details ticker z-scores at face value. But what about actually testing significance for a single event against other macro indicators? To do this, examine the October CPI market shown below. Upon initial hypothesis, it would appear that there is a significant price jump right before the market closes.
+
+![](assets/inflation_oct2025.png)
+
+To test whether October CPI behaved suspiciously in the last hour before release, I treated it as one macro event among many and built a permutation test around its last-hour price move. For each macro market (CPI, payrolls, Fed, etc.), the z-score for the last-hour change in price is captured, so \|z\| measures how many standard deviations that move was relative to that market's own recent volatility. The test statistic T is the difference between \|z\| for October CPI and the average \|z\| across all the other macro events. In the real data, T is negative, which means October CPI's last-hour move was actually smaller than the average macro move, not larger. To see whether that could easily happen by chance under a world with "no special October," the initial \|z\| values are kept fixed but are repeatedly shuffled with one event labeled "October CPI," recomputed T. Here, the null distribution shown in the permutation histogram is built. The white vertical line is the observed T for the real October CPI market, and it sits in the thick middle of this null distribution, with a p-value around 0.57. In other words, under a world where October CPI behaves like any other macro event, there would be a test statistic at least this extreme more than half the time.
+
+```{r}
+# Permutation test for one "suspicious" event - 1 hour
+set.seed(123)
+target_event <- "KXCPIYOY-25OCT"
+
+events_macro <- events |>
+  filter(
+    !is.na(z_last_hour),
+    series %in% c("KXCPIYOY", "KXPCECORE", "KXPAYROLLS", "KXFEDDECISION", "FEDDECISION", "KXU3")
+  )
+
+z_abs     <- abs(events_macro$z_last_hour)
+is_target <- events_macro$event == target_event
+
+obs_stat <- mean(z_abs[is_target]) - mean(z_abs[!is_target])
+
+B <- 10000
+perm_stats <- replicate(B, {
+  perm_label <- sample(is_target)
+  mean(z_abs[perm_label]) - mean(z_abs[!perm_label])
+})
+
+p_perm <- mean(perm_stats >= obs_stat)
+p_perm
+
+cpi <- events |> filter(series == "KXCPIYOY")
+
+events <- events %>%
+  mutate(
+    abs_z_10m = abs(z_last_10m),
+    is_cpi = if_else(series == "KXCPIYOY", "CPI", "Other")
+  )
+
+cpi_vals   <- events |> filter(is_cpi == "CPI")   |> pull(abs_z_10m)
+other_vals <- events |> filter(is_cpi == "Other") |> pull(abs_z_10m)
+
+cpi_vals   <- cpi_vals[!is.na(cpi_vals)]
+other_vals <- other_vals[!is.na(other_vals)]
+
+obs_diff <- mean(cpi_vals) - mean(other_vals)
+obs_diff
+
+set.seed(123)
+B <- 10000
+perm_stats_10m <- replicate(B, {
+  combined <- sample(c(cpi_vals, other_vals))
+  mean(combined[1:length(cpi_vals)]) - mean(combined[(length(cpi_vals)+1):length(combined)])
+})
+
+p_perm_10m <- mean(perm_stats_10m <= obs_diff)
+p_perm_10m
+
+tibble(stat = perm_stats) |>
+  ggplot(aes(x = stat)) +
+  geom_histogram(
+    bins = 30,
+    fill = kalshi_green,
+    colour = "black",
+    linewidth = 0.2
+  ) +
+  geom_vline(
+    xintercept = obs_stat,
+    colour = "white",
+    linewidth = 1
+  ) +
+  labs(
+    title = "Is October CPI an Outlier?",
+    subtitle = "Permutation Distribution of T (meanZ_target − meanZ_others)",
+    x = "T Under Random Relabeling",
+    y = "Count of Permutations"
+  ) +
+  theme_kalshi()
+```
+
+The permutation results show that October CPI's last-hour movement is not unusual relative to the rest of the macro events. The test statistic $T$, which compares the absolute last-hour z-score for October CPI to the average across all other markets, is negative in the real data, meaning October CPI moved less than a typical macro release. In the permutation distribution, the observed $T$ (white line) falls squarely inside the high-density region of the null, and the corresponding p-value of 0.8699 indicates that differences this large—or larger—occur routinely under random relabeling.
+
+In other words, viewed in isolation, October CPI's last-hour behavior is entirely consistent with ordinary market variation. The ranking bar chart reinforces the same conclusion: once all events are ordered by the size of their last-hour moves, October CPI lands in the middle of the distribution rather than in the tail.
+
+We also performed an analogous test using the last ten minutes before the release. Here, the average \|z\| for CPI was actually lower than that of other macro series (observed difference ≈ −1.57), and a left-tailed permutation test returned a very small p-value (0.0006). This does not imply CPI contained abnormal activity; rather, it suggests the opposite—in the final 10 minutes, CPI was significantly calmer than other indicators.
+
+Taken together, these tests show that October CPI does not display signs of unusual pre-release volatility at either horizon, and offers no statistical evidence of abnormal information flow.
+
+```{r}
+cluster_input <- events |>
+  dplyr::mutate(row_id = dplyr::row_number()) |>
+  dplyr::select(
+    row_id,
+    z_last_hour,
+    z_last_10m,
+    mean_hr,
+    mean_10m,
+    mean_base
+  )
+
+cluster_complete <- cluster_input |>
+  tidyr::drop_na()
+
+cluster_scaled <- cluster_complete |>
+  dplyr::select(z_last_hour, z_last_10m, mean_hr, mean_10m, mean_base) |>
+  scale()
+
+km <- kmeans(cluster_scaled, centers = 3)
+events$cluster <- NA_integer_
+events$cluster[cluster_complete$row_id] <- km$cluster
+
+events |>
+  group_by(series, cluster) |>
+  summarise(n = n(), .groups = "drop")
+```
+
+Beyond individual z-scores, the clustering analysis makes the cross-series differences visually clear. Using only the last-hour and last–ten-minute z-scores, k-means separates events into three clear groups.
+
+1.  **High-volatility cluster (green):** almost entirely Core PCE and Payrolls events, consistent with their large \|z\| values in earlier tables.
+2.  **Moderate cluster (red):** most CPI events fall here — they move, but do not dominate the extremes.
+3.  **Low-volatility cluster (blue):** almost exclusively Federal Reserve decisions and unemployment (U3) releases, reflecting their tightly clustered, near-zero z-scores.
+
+This confirms the pattern seen throughout the descriptive analysis: macro releases do not behave uniformly, and some event types produce far more last-minute repricing than others.
+
+```{r}
+events |>
+  mutate(abs_z_hr = abs(z_last_10m)) |>
+  ggplot(aes(x = series, y = abs_z_10m)) +
+  geom_boxplot() +
+  geom_point(color = kalshi_green, alpha = 0.6)+
+  labs(
+    title = "Distribution of Last-10m |Z|-Scores by Series",
+    x = "Series",
+    y = "|z_last_10m|"
+  ) +
+  theme_kalshi()
+```
+
+Additionally, in the final ten minutes before release, Core PCE remains the most volatile, while CPI shows very few large deviations and Fed/U3 remain nearly flat. The compression of CPI's tail behavior at this horizon further supports that its volatility is episodic rather than structural.
+
+```{r}
+early_late <- events |>
+  dplyr::select(series, z_6h, z_last_10m) |>
+  filter(!is.na(z_6h), !is.na(z_last_10m))
+
+ggplot(early_late,
+       aes(x = z_6h, y = z_last_10m, color = series)) +
+  geom_point(size = 3, alpha = 0.9) +
+  geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.4) +
+  geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.4) +
+  labs(
+    title = "Early vs Late Pre-Release Volatility",
+    x = "Z-Score 6 Hours Before Release (z_6h)",
+    y = "Z-Score in Last 10 Minutes (z_last_10m)"
+  )+ theme_kalshi() + theme(legend.text = element_text(color = "white"))
+```
+
+Plotting 6-hour z-scores against last-10-minute z-scores highlights how different indicators "heat up" approaching the release. Core PCE consistently shows late acceleration, Payrolls displays occasional surges, CPI remains more balanced, and Fed/U3 cluster tightly around zero throughout.
+
+```{r}
+z_mat <- events |>
+  dplyr::select(z_72h, z_48h, z_24h, z_12h,
+         z_6h, z_3h, z_last_hour, z_last_10m)
+
+z_mat_complete <- z_mat |>
+  drop_na()
+
+events_pca <- events |>
+  filter(complete.cases(z_mat)) |>
+  dplyr::select(series)
+
+pca_res <- prcomp(z_mat_complete, center = TRUE, scale. = TRUE)
+
+pca_scores <- as.data.frame(pca_res$x[, 1:2]) |>
+  setNames(c("PC1", "PC2")) |>
+  bind_cols(events_pca)
+
+ggplot(pca_scores,
+       aes(x = PC1, y = PC2, color = series)) +
+  geom_point(size = 1.5, alpha = 0.9) +
+  labs(
+    title = "PCA of Pre-Release Volatility Term Structure",
+    x = "Overall volatility level",
+    y = "Timing of volatility"
+  ) +
+  theme_kalshi() +
+  theme(legend.text = element_text(color = "white"))
+
+pca_var <- summary(pca_res)$importance["Proportion of Variance", 1:2]
+pca_var
+```
+
+Additionally, principal component analysis (PCA) offers a complementary view of the term structure of volatility. The first component captures overall volatility level, placing PCE and Payrolls at one end and Fed/U3 at the other, with CPI in the middle. The second component reflects differences in timing, separating releases that build volatility early from those that spike only near the announcement.
+
+```{r}
+z_cols <- c("z_72h", "z_48h", "z_24h", "z_12h",
+            "z_6h", "z_3h", "z_last_hour", "z_last_10m")
+
+z_long <- events |>
+  dplyr::select(any_of(z_cols)) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "window",
+    values_to = "z_value"
+  )
+
+z_long <- z_long |>
+  filter(is.finite(z_value))
+
+ggplot(z_long, aes(x = z_value)) +
+  geom_density(fill = "steelblue", alpha = 0.5) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "red") +
+  facet_wrap(~window, scales = "free") +
+  theme_minimal(base_size = 14) +
+  labs(
+    title = "Distribution of Z-Scores Across All Events by Time Window",
+    subtitle = "If markets were fully efficient, all distributions should be centered at zero.",
+    x = "Z-score",
+    y = "Density"
+  ) + theme_kalshi() + theme(legend.text = element_text(color = "white"))
+```
+
+Additionally, examining z-score distributions across all windows shows that heavy right-tails are driven almost entirely by PCE and Payrolls. CPI displays a mix of calm and active months, but not a persistent tail, while Fed and unemployment markets remain concentrated near zero across every horizon.
+
+Taken together, the full set of diagnostics—summary statistics, permutation testing, clustering, PCA, and z-score term structures—shows that prediction markets on Kalshi behave very differently across macroeconomic releases. The most striking pattern is not extreme behavior in CPI, but rather the consistently elevated and highly skewed pre-release movements in Core PCE and Nonfarm Payrolls, which dominate the upper tails across nearly every z-score window and form the core of the high-volatility cluster. CPI behaves more episodically: it produces occasional large jumps, but these occur infrequently enough that the series does not display a persistent or structural pattern of abnormal volatility. Meanwhile, Federal Reserve decisions and unemployment (U3) markets remain tightly clustered near zero at all horizons, demonstrating exceptionally calm pre-release behavior and confirming that the methodology is not simply amplifying noise.
+
+These heterogeneous volatility signatures underscore the importance of the engineering that underlies the analysis. Winner-contract filtering, baseline standardization, and diagnostics for thin or missing markets ensure that the z-scores reflect genuine trading activity rather than artifacts of data quality. With these safeguards in place, the patterns observed are internally consistent: some macro markets genuinely "heat up" before release, while others remain steady.
+
+Overall, the evidence suggests that certain economic indicators—especially Core PCE and Payrolls—are far more prone to last-minute repricing than others, whereas CPI's volatility is real but intermittent, and Fed/U3 markets show virtually no pre-release anomalies. These results point toward meaningful variation in how information arrives across macroeconomic series and open the door for future research with larger samples or richer microstructure data to study the mechanisms behind these differences.
+
+## Additional Graphs
+
+```{r}
+events_macro <- events_macro |>
+  mutate(
+    abs_z = abs(z_last_hour),
+    is_target = event == target_event
+  ) |>
+  arrange(abs_z) |>
+  mutate(rank = row_number())
+
+ggplot(events_macro, aes(x = rank, y = abs_z, fill = is_target)) +
+  geom_col(width = 0.8, colour = "black") +
+  scale_fill_manual(
+    values = c(`TRUE` = kalshi_green, `FALSE` = "grey40"),
+    guide = "none"
+  ) +
+  labs(
+    title = "Last-Hour Move Size Across Indicator Markets",
+    subtitle = "October CPI Highlighted in Green",
+    x = "Event Ranked by Z",
+    y = "Z For Last-Hour Price Move"
+  ) +
+  theme_kalshi()+
+  theme(legend.text = element_text(color = "white"))
+```
+
+This ranking plot orders all macro events by the magnitude of their last-hour \|z\|-score and highlights the October CPI release in green. October CPI falls squarely in the lower-middle portion of the distribution—far from the extreme tail—indicating that its pre-release movement was modest relative to other indicators. The largest last-hour spikes come from Core PCE and Payrolls events, which dominate the right tail. This visualization reinforces that October CPI was not unusually volatile and does not stand out as an anomaly in the broader cross-market landscape.
+
+```{r}
+vol_curve <- events |>
+  dplyr::select(series, z_72h, z_48h, z_24h, z_12h, z_6h, z_3h,
+         z_last_hour, z_last_10m) |>
+  tidyr::pivot_longer(
+    cols = starts_with("z_"),
+    names_to = "window",
+    values_to = "z"
+  ) |>
+  mutate(
+    abs_z = abs(z),
+    window = factor(window,
+      levels = c("z_72h", "z_48h", "z_24h", "z_12h", "z_6h", "z_3h",
+                 "z_last_hour", "z_last_10m")
+    )
+  ) |>
+  group_by(series, window) |>
+  summarise(mean_abs_z = mean(abs_z, na.rm = TRUE), .groups = "drop") |>
+  group_by(series) |>
+  mutate(rel = mean_abs_z / first(mean_abs_z))
+
+ggplot(vol_curve, aes(x = window, y = rel, group = series, color = series)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2.5) +
+  labs(
+    title = "Relative Build-Up of Pre-Release Volatility",
+    x = "Window Before Release",
+    y = "Relative Mean |Z|-Score"
+  ) + theme_kalshi() + theme(legend.text = element_text(color = "white"))
+
+build_up <- events |>
+  dplyr::select(series,
+         z_72h, z_48h, z_24h, z_12h,
+         z_6h, z_3h, z_last_hour, z_last_10m) |>
+  pivot_longer(
+    cols = starts_with("z_"),
+    names_to = "window",
+    values_to = "z"
+  ) |>
+  mutate(
+    abs_z  = abs(z),
+    window = factor(
+      window,
+      levels = c("z_72h", "z_48h", "z_24h", "z_12h",
+                 "z_6h", "z_3h", "z_last_hour", "z_last_10m")
+    )
+  ) |>
+  group_by(series, window) |>
+  summarise(median_abs_z = median(abs_z, na.rm = TRUE), .groups = "drop")
+```
+
+This figure illustrates how average volatility evolves as the release approaches for each macroeconomic indicator. Core PCE and Payrolls show the steepest acceleration, with both series rising sharply in the final hour and Core PCE reaching the highest overall levels. CPI increases moderately but remains well below these extremes, while Unemployment (U3) and Federal Reserve decisions remain stable across all horizons.
+
+```{r}
+ggplot(build_up,
+       aes(x = window, y = median_abs_z,
+           group = series, color = series)) +
+  geom_line(size = 1.1) +
+  geom_point(size = 2.4) +
+  labs(
+    title = "Median |Z|-Score Build-Up Before Release",
+    x = "Window Before Release",
+    y = "Median |Z|-Score"
+  )+ theme_kalshi() + theme(legend.text = element_text(color = "white"))
+```
+
+```{r}
+z_summary <- z_long |>
+  group_by(window) |>
+  summarise(mean_z = mean(z_value, na.rm = TRUE))
+
+ggplot(z_summary, aes(x = window, y = mean_z)) +
+  geom_col(fill="seagreen3") +
+  geom_hline(yintercept=0, linetype="dashed", color="red") +
+  labs(
+    title="Mean Z-score Drift by Time Window",
+    subtitle="A fully efficient market would show means ≈ 0 at all horizons",
+    y="Mean Z-score", x="Time Window"
+  ) +
+  theme_kalshi() +
+  theme(legend.text = element_text(color = "white"))
+```
+
+```{r}
+z_ttest <- t.test(z_long$z_value, mu = 0, alternative = "greater")
+z_ttest$estimate
+z_ttest$p.value
+```
+
+A one-sided t-test confirms that the average signed z-score across all windows is significantly greater than zero (mean ≈ 0.72, p \< 6 × 10⁻¹¹). In a fully efficient market with no directional bias, mean z-scores would center at zero. The strongly positive result indicates a systematic upward drift in pre-release price movements—consistent with directional positioning or asymmetric payoff structures—but the magnitude of the drift remains small relative to the cross-series volatility patterns discussed earlier.
+
+# V. Live Monitor
+
+As a potential extension, I also built a real-time monitor that applies the same 8-hour baseline framework to active Kalshi markets. Instead of analyzing historical releases, `live_monitor.py` queries markets scheduled to close within the next few hours, fetches their 1-minute candle history, and computes a z-score of the current price vs. the recent baseline. Markets with unusually large \|z\| are flagged as candidates for further investigation.
+
+The live monitor code is in `live_monitor.py`. The analysis chunks below are set to `eval: FALSE` because the December 2025 data used during development has since rolled off the Kalshi API.
+
+```{python}
+#| eval: FALSE
+import requests
+from datetime import datetime, timedelta, timezone
+import pandas as pd
+
+REST_BASE = "https://api.elections.kalshi.com/trade-api/v2"
+
+def markets_closing_soon_any(window_minutes=120):
+    now = datetime.now(timezone.utc)
+    params = {
+        "status": "open",
+        "min_close_ts": int(now.timestamp()),
+        "max_close_ts": int((now + timedelta(minutes=window_minutes)).timestamp()),
+    }
+    r = requests.get(f"{REST_BASE}/markets", params=params, timeout=30)
+    r.raise_for_status()
+    rows = []
+    for m in r.json().get("markets", []):
+        close_raw = m.get("close_time") or m.get("latest_expiration_time")
+        if not close_raw:
+            continue
+        close_dt = datetime.fromisoformat(close_raw.replace("Z", "+00:00"))
+        rows.append({
+            "series_ticker": m.get("series_ticker"),
+            "event_ticker":  m.get("event_ticker"),
+            "market_ticker": m["ticker"],
+            "close_time":    close_dt,
+        })
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["mins_to_close"] = (df["close_time"] - now).dt.total_seconds() / 60
+    return df.sort_values("mins_to_close")
+
+df_soon_any = markets_closing_soon_any(window_minutes=180)
+df_soon_any.head(20)
+```
+
+# VI. Conclusion
+
+This project set out to test a concrete question: do Kalshi prediction markets show statistically unusual price movements in the minutes before major macroeconomic data releases? Using Kalshi's public API, I built a pipeline that reconstructs one-minute candles, identifies the winning contract for each event, and compares the final hour and final ten minutes to a seven-hour intraday baseline. Abnormality is measured with standardized z-scores, so each event is evaluated against its own normal volatility rather than some market-wide rule of thumb.
+
+The evidence points to a clear hierarchy. Core PCE also produces very large z-scores, with half of events exceeding |z| = 2 in the last hour and some surpassing 7–8 standard deviations. Payrolls markets show moderate anomalies in some months but lack the consistency seen in PCE. Clustering and summary statistics reinforce this picture: PCE and Payroll events dominate the high-volatility cluster, while Fed and unemployment releases sit firmly in the low-volatility group.
+
+The project also highlights how much engineering sits behind a clean and simple statistical statement. Winner-contract filtering, baseline window design, and diagnostic checks for missing or flat prices all mattered for obtaining trustworthy z-scores. At the same time, there are clear limits: this analysis covers a single platform, a modest number of events, and minute-level candles rather than full order-book data. Future work could extend this approach to more years of Kalshi data, other prediction venues, and richer microstructure features such as depth, imbalance, and trade size. With those extensions, the same framework could serve as a real-time monitoring tool for exchanges or regulators who want to detect suspicious pre-announcement activity instead of only studying it after the fact.
+
+# Appendix
+
+```{r}
+k <- sum(cpi$big_move_last_hr, na.rm = TRUE)
+n <- sum(!is.na(cpi$big_move_last_hr))
+binom.test(k, n, p = 0.05)
+```
+
+```{r}
+set.seed(47)
+B <- 5000
+boot_diffs <- numeric(B)
+
+combined <- c(cpi_vals, other_vals)
+n_cpi <- length(cpi_vals)
+
+for (b in seq_len(B)) {
+  idx <- sample(seq_along(combined), size = n_cpi, replace = TRUE)
+  boot_cpi   <- combined[idx]
+  boot_other <- combined[-idx]
+  boot_diffs[b] <- mean(boot_cpi) - mean(boot_other)
+}
+
+quantile(boot_diffs, c(0.025, 0.975))
+```
+
+```{r}
+events |>
+  filter(!is.na(z_last_hour), !is.na(n_hr)) |>
+  mutate(abs_z_hr = abs(z_last_hour)) |>
+  ggplot(aes(x = n_hr, y = abs_z_hr, color = series)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  labs(
+    title = "Last-Hour Volatility vs Liquidity",
+    x = "Number of Quotes/Trades in Last Hour (n_hr)",
+    y = "|z_last_hour|"
+  ) +
+  theme_kalshi()+
+  theme(legend.text = element_text(color = "white"))
+```
+
+```{r}
+events |>
+  ggplot(aes(x = z_last_hour, y = z_last_10m, color = series)) +
+  geom_point() +
+  labs(
+    title = "Pre-Release Volatility: Last Hour vs Last 10 Minutes",
+    x = "z_last_hour",
+    y = "z_last_10m",
+    color = "Series"
+  ) +
+  theme_kalshi() +
+  theme(legend.text = element_text(color = "white"))
+```

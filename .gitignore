@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.Rproj.user/
+.Rhistory
+.RData
+*_files/
+*.html
+*.pdf
